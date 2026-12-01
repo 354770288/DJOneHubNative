@@ -1,19 +1,7 @@
-name: Release
+name: Cross-build verified release on Tahoe Intel
 on:
-  workflow_call:
-    inputs:
-      version:
-        type: string
-        required: true
-  workflow_dispatch:
-    inputs:
-      version:
-        type: string
-        required: true
   push:
-    branches: [main]
-    tags: ['v*']
-    paths: [VERSION]
+    branches: [qa/intel-build-0.1.5]
 permissions:
   contents: read
 jobs:
@@ -21,7 +9,7 @@ jobs:
     uses: ./.github/workflows/checks.yml
   build:
     needs: checks
-    runs-on: macos-26
+    runs-on: macos-26-intel
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     env:
@@ -33,6 +21,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          ref: 4634739aef48bcd5434176942bb91a291505ef05
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: backend/go.mod
@@ -209,28 +198,3 @@ jobs:
             dist/*.dmg
             dist/*.tar.gz
             dist/SHA256SUMS
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      TAG: ${{ needs.build.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: release-files
-          path: dist
-      - name: Publish verified files
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          sha256sum -c SHA256SUMS
-          if ref=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha 2>err); then
-            test "$ref" = "$GITHUB_SHA" || { echo "Tag belongs to a different commit"; exit 1; }
-          elif ! grep -Eq 'HTTP (404|422)' err; then cat err >&2; exit 1; fi
-          args=(--target "$GITHUB_SHA" --title "$TAG" --generate-notes)
-          if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
-          gh release create "$TAG" "${args[@]}" *.dmg *.tar.gz SHA256SUMS

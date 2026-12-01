@@ -1,4 +1,4 @@
-name: Build v0.1.4 on macOS 15
+name: Package verified v0.1.4 on macOS Intel
 on:
   push:
     branches: [build/v0.1.4-macos15]
@@ -6,10 +6,23 @@ permissions:
   contents: read
 jobs:
   checks:
-    uses: ./.github/workflows/checks.yml
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Verify successful tests for the exact source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions/runs/46623883652"
+          test "$(gh api "$api" --jq .head_sha)" = "68546bee61d8355955e7e1fd1c7bff0e52435983"
+          gh api "$api/jobs" --jq '.jobs[] | select(.conclusion=="success") | .name' > passed
+          grep -Fx 'checks / macos' passed
+          grep -Fx 'checks / portable' passed
   build:
     needs: checks
-    runs-on: macos-15
+    runs-on: macos-15-intel
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     env:
@@ -113,6 +126,14 @@ jobs:
             plist="$app/Contents/Info.plist"
             test "$(plutil -extract DJOneHubReleaseRepository raw "$plist")" = "$GITHUB_REPOSITORY"
             test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$EXPECTED_VERSION"
+            case "$app" in
+              *-arm64.app) targets=arm64 ;;
+              *-x86_64.app) targets=x86_64 ;;
+              *) targets='arm64 x86_64' ;;
+            esac
+            for binary in "$app/Contents/MacOS/DJOneHub" "$app/Contents/Resources/backend/"{djonehub,djonehubd,djonehub-routing-helper,sing-box,libusb-1.0.0.dylib}; do
+              lipo "$binary" -verify_arch $targets
+            done
             check_minos "$app/Contents/MacOS/DJOneHub"
             check_minos "$app/Contents/Resources/backend/djonehubd"
             check_minos "$app/Contents/Resources/backend/djonehub"

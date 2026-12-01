@@ -51,6 +51,7 @@ func TestSMSEmailCardAndDirection(t *testing.T) {
 		{Sender: "sender", Content: "old card", Timestamp: now, Direction: "in"},
 		{Sender: "sender", Content: "new card", Timestamp: now.Add(2 * time.Minute), Direction: "in"},
 		{Sender: "sender", Content: "outgoing", Timestamp: now.Add(2 * time.Minute), Direction: "out"},
+		{Content: "undecodable serial PDU", Timestamp: now.Add(2 * time.Minute), Direction: "in"},
 		{Sender: "PDU", Content: "parse error", Timestamp: now.Add(2 * time.Minute)},
 	}
 	got := changed.candidates(items)

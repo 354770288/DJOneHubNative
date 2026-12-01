@@ -77,7 +77,7 @@ func isActiveEmailProfile(card string, groups []esim.EUICCProfiles) bool {
 func (c smsEmailCapture) candidates(items []receivedSMS) []smsmail.Message {
 	var messages []smsmail.Message
 	for _, item := range items {
-		if item.Direction != "in" || item.Content == "" || item.Timestamp.Before(c.connectedAt) {
+		if item.Direction != "in" || item.Sender == "" || item.Content == "" || item.Timestamp.Before(c.connectedAt) {
 			continue
 		}
 		messages = append(messages, smsmail.Message{ID: smsStableID(item), Sender: item.Sender, Body: item.Content, Received: item.Timestamp})
@@ -100,6 +100,12 @@ func (a *app) forwardReceivedSMS(c smsEmailCapture, items []receivedSMS) {
 		return
 	}
 	groups, err := manager.GetProfiles()
+	// A hot swap can leave a cached profile list from the previous eUICC.
+	if err == nil && !isActiveEmailProfile(c.card, groups) {
+		if err = manager.RefreshOverview(); err == nil {
+			groups, err = manager.GetProfiles()
+		}
+	}
 	if err != nil || !isActiveEmailProfile(c.card, groups) {
 		return
 	}

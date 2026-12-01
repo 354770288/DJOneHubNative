@@ -1,0 +1,43 @@
+name: Publish verified v0.1.4 assets
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-verified-v014.yml']
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Confirm source and artifact identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          src=68546bee61d8355955e7e1fd1c7bff0e52435983
+          git diff --exit-code "$src" HEAD -- . ':(exclude).github/workflows'
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15476798908" --jq .digest)
+          test "$digest" = sha256:6dd1bf0bf22aaa69c1ccdb91581a6009b4853e72ba6596e23d1bf9e2cace8d58
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: 15476798908
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: 46627469999
+          path: dist
+      - name: Publish from main
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create v0.1.4 --target "$GITHUB_SHA" --title v0.1.4 --generate-notes \
+            DJOneHub-v0.1.4{,-arm64,-x86_64}.dmg sing-box-1.13.16-source.tar.gz SHA256SUMS

@@ -297,7 +297,7 @@ func main() {
 
 	instance := &app{modem: manager, port: port, smsPollInterval: 8 * time.Second}
 	instance.initSMSArchive()
-	manager.SetSMSCallback(instance.recordSMS)
+	manager.SetDisableURCRead(true) // The shared poller owns reads and cleanup on both transports.
 	manager.SetRingCallback(instance.onURCRing)
 	manager.SetClipCallback(instance.onURCClip)
 	manager.SetHangupCallback(instance.onURCHangup)
@@ -324,8 +324,6 @@ func main() {
 	} else {
 		instance.installESIMManager(esimManager, false)
 	}
-
-	go manager.CheckAllSMS()
 
 	serve(instance, listen)
 }
@@ -395,9 +393,7 @@ func serve(instance *app, listen string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	instance.startEmailForwarder(ctx)
-	if instance.modem == nil {
-		go instance.startSMSPoller(ctx)
-	}
+	go instance.startSMSPoller(ctx)
 
 	ln, err := listenWith(listen, server)
 	if err != nil {
@@ -645,19 +641,6 @@ func usbSpeedName(speed int) string {
 	}
 }
 
-func (a *app) recordSMS(sender, content string, timestamp time.Time) {
-	items := []receivedSMS{{Sender: sender, Content: content, Timestamp: timestamp, Direction: "in"}}
-	capture := a.beginEmailCapture()
-	a.mergeSMS(items)
-	if !a.forwardReceivedSMS(capture, items) {
-		if _, err := a.smsArchive.add(items); err != nil {
-			a.setSMSPollStatus(err)
-		} else {
-			a.setSMSPollStatus(errors.New("短信来源或邮件投递待核对，已保存到本机"))
-		}
-	}
-}
-
 func (a *app) mergeSMS(messages []receivedSMS) (newCount int, total int) {
 	a.smsMu.Lock()
 	defer a.smsMu.Unlock()
@@ -729,9 +712,6 @@ func (a *app) startSMSPoller(ctx context.Context) {
 func (a *app) pollSMSOnce() error {
 	a.smsPollMu.Lock()
 	defer a.smsPollMu.Unlock()
-	if a.modem != nil {
-		return nil
-	}
 	if err := a.ensureUSBAT(); err != nil {
 		a.setSMSPollStatus(err)
 		return err
@@ -741,7 +721,7 @@ func (a *app) pollSMSOnce() error {
 	if a.smsAdopt && capture.epoch.IsZero() {
 		card = a.emailCardID()
 	}
-	messages, readErr := a.readUSBATSMS()
+	messages, readErr := a.readStoredSMS()
 	newCount, total := a.mergeSMS(messages)
 	mailOK := a.forwardReceivedSMS(capture, messages)
 	err := readErr
@@ -760,7 +740,7 @@ func (a *app) pollSMSOnce() error {
 				}
 				ready = append(ready, m)
 			}
-			err = a.usbAT.smsTransaction(func(cmd smsCommand) error { return cleanArchivedSMS(cmd, card, ready) })
+			err = a.smsTransaction(func(cmd smsCommand) error { return cleanArchivedSMS(cmd, card, ready) })
 			if err == nil && held {
 				err = errors.New("卡号短时中断，来源待核对的模块短信已保留")
 			}
@@ -1341,7 +1321,7 @@ func (a *app) smsStatus(w http.ResponseWriter, _ *http.Request) {
 	a.smsMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":           count,
-		"polling":         a.modem == nil,
+		"polling":         true,
 		"poll_interval_s": int(a.smsPollInterval.Seconds()),
 		"last_poll":       lastPoll,
 		"last_poll_error": lastPollError,
@@ -1349,19 +1329,14 @@ func (a *app) smsStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *app) refreshSMS(w http.ResponseWriter, _ *http.Request) {
-	if a.modem == nil {
-		if err := a.pollSMSOnce(); err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		a.smsMu.RLock()
-		count := len(a.sms)
-		a.smsMu.RUnlock()
-		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "count": count})
+	if err := a.pollSMSOnce(); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	go a.modem.CheckAllSMS()
-	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+	a.smsMu.RLock()
+	count := len(a.sms)
+	a.smsMu.RUnlock()
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "count": count})
 }
 
 // POST /api/sms/delete：删除单条短信并同步内存缓存。
@@ -1398,37 +1373,43 @@ func (a *app) deleteSMS(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]bool{"deleted": false})
 			return
 		}
+		archiveDeleted := 0
+		if a.smsArchive != nil {
+			var err error
+			archiveDeleted, err = a.smsArchive.removeMatching(func(m receivedSMS) bool { return smsStableID(m) == body.ID })
+			if err != nil {
+				writeError(w, 500, err.Error())
+				return
+			}
+		}
 		a.smsMu.Lock()
 		var memoryDeleted int
 		a.sms, memoryDeleted = removeSMSByID(a.sms, body.ID)
 		a.smsMu.Unlock()
-		archiveDeleted := 0
-		if a.smsArchive != nil {
-			archiveDeleted = a.smsArchive.removeID(body.ID)
-		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": memoryDeleted+archiveDeleted > 0})
 		return
 	}
 	memory := strings.ToUpper(strings.TrimSpace(body.Storage))
 	if memory == "LOCAL" {
-		a.smsArchive.remove(body.Sender, body.Content, body.Timestamp)
+		if err := a.smsArchive.remove(body.Sender, body.Content, body.Timestamp); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 		return
 	}
-	if a.modem != nil {
-		writeError(w, http.StatusServiceUnavailable, "module SMS deletion is only available through USB AT")
+	var selected []receivedSMS
+	for _, m := range a.allSMS() {
+		if !m.Archived && m.ModuleStorage == memory && m.ModuleIndex == body.Index && (body.ID == "" || smsStableID(m) == body.ID) {
+			selected = append(selected, m)
+		}
+	}
+	if len(selected) != 1 || len(selected[0].parts) == 0 {
+		writeError(w, http.StatusConflict, "短信位置已变化，请刷新")
 		return
 	}
-	if err := a.ensureUSBAT(); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable: "+err.Error())
-		return
-	}
-	if _, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
-		writeError(w, http.StatusBadGateway, "select storage: "+err.Error())
-		return
-	}
-	if _, err := a.usbAT.Command(fmt.Sprintf("AT+CMGD=%d", body.Index), 10*time.Second); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+	if err := a.removeStoredSMS(selected); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	a.smsMu.Lock()
@@ -1462,76 +1443,38 @@ func (a *app) deleteSMSSender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	allMatches := 0
-	for _, item := range a.allSMS() {
-		if smsSenderMatches(item.Sender, body.Sender) {
-			allMatches++
-		}
-	}
-
-	a.smsMu.RLock()
-	memoryItems := append([]receivedSMS(nil), a.sms...)
-	a.smsMu.RUnlock()
-	indicesByMemory := make(map[string]map[int]struct{})
-	for _, item := range memoryItems {
-		if !smsSenderMatches(item.Sender, body.Sender) || item.ModuleIndex <= 0 || item.Archived {
+	var originals []receivedSMS
+	for _, m := range a.allSMS() {
+		if !smsSenderMatches(m.Sender, body.Sender) {
 			continue
 		}
-		memory := strings.ToUpper(strings.TrimSpace(item.ModuleStorage))
-		if memory == "" {
-			memory = "ME"
+		allMatches++
+		if !m.Archived && len(m.parts) > 0 {
+			originals = append(originals, m)
 		}
-		if indicesByMemory[memory] == nil {
-			indicesByMemory[memory] = make(map[int]struct{})
-		}
-		indicesByMemory[memory][item.ModuleIndex] = struct{}{}
 	}
-
-	if len(indicesByMemory) > 0 {
-		if a.modem != nil {
-			writeError(w, http.StatusServiceUnavailable, "module SMS deletion is only available through USB AT")
+	if len(originals) > 0 {
+		if err := a.removeStoredSMS(originals); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
 			return
-		}
-		if err := a.ensureUSBAT(); err != nil {
-			writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable: "+err.Error())
-			return
-		}
-		memories := make([]string, 0, len(indicesByMemory))
-		for memory := range indicesByMemory {
-			memories = append(memories, memory)
-		}
-		sort.Strings(memories)
-		for _, memory := range memories {
-			if _, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
-				writeError(w, http.StatusBadGateway, "select storage: "+err.Error())
-				return
-			}
-			indices := make([]int, 0, len(indicesByMemory[memory]))
-			for index := range indicesByMemory[memory] {
-				indices = append(indices, index)
-			}
-			sort.Sort(sort.Reverse(sort.IntSlice(indices)))
-			for _, index := range indices {
-				if _, err := a.usbAT.Command(fmt.Sprintf("AT+CMGD=%d", index), 10*time.Second); err != nil {
-					writeError(w, http.StatusBadGateway, fmt.Sprintf("delete %s index %d: %v", memory, index, err))
-					return
-				}
-			}
 		}
 	}
 
+	if a.smsArchive != nil {
+		if _, err := a.smsArchive.removeMatching(func(m receivedSMS) bool { return smsSenderMatches(m.Sender, body.Sender) }); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+	}
 	a.smsMu.Lock()
 	filtered := a.sms[:0]
-	for _, item := range a.sms {
-		if smsSenderMatches(item.Sender, body.Sender) {
-			continue
+	for _, m := range a.sms {
+		if !smsSenderMatches(m.Sender, body.Sender) {
+			filtered = append(filtered, m)
 		}
-		filtered = append(filtered, item)
 	}
 	a.sms = filtered
 	a.smsMu.Unlock()
-	if a.smsArchive != nil {
-		a.smsArchive.removeSender(body.Sender)
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":       allMatches > 0,
@@ -1650,7 +1593,10 @@ func (a *app) clearSMS(w http.ResponseWriter, r *http.Request) {
 		details["me"] = map[string]any{"ok": true, "before": before, "after": after}
 	}
 	if body.Local {
-		a.smsArchive.clear()
+		if err := a.smsArchive.clear(); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
 		a.smsMu.Lock()
 		a.sms = nil
 		a.smsMu.Unlock()

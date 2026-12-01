@@ -25,9 +25,31 @@ func (cmd smsCommand) selectSMS(storage string) error {
 	_, err := cmd.checked(fmt.Sprintf("AT+CPMS=%q,%q,%q", storage, storage, storage))
 	return err
 }
-func (a *app) readUSBATSMS() ([]receivedSMS, error) {
+func (a *app) smsTransaction(work func(smsCommand) error) error {
+	if a.modem == nil {
+		return a.usbAT.smsTransaction(work)
+	}
+	return a.modem.WithSMSCommands(func(run func(string, time.Duration) (string, error)) error {
+		return work(func(s string, t time.Duration) (string, error) {
+			response, err := run(s, t)
+			// Serial transport consumes terminal OK. USB retains it.
+			if err == nil && !callModeATResponseIsError(response) {
+				response += "\r\nOK"
+			}
+			return response, err
+		})
+	})
+}
+func (a *app) removeStoredSMS(items []receivedSMS) error {
+	if err := a.ensureUSBAT(); err != nil {
+		return err
+	}
+	card := a.emailCardID()
+	return a.smsTransaction(func(cmd smsCommand) error { return cleanArchivedSMS(cmd, card, items) })
+}
+func (a *app) readStoredSMS() ([]receivedSMS, error) {
 	var items []receivedSMS
-	err := a.usbAT.smsTransaction(func(cmd smsCommand) error {
+	err := a.smsTransaction(func(cmd smsCommand) error {
 		if _, err := cmd.checked("AT+CMGF=0"); err != nil {
 			return err
 		}

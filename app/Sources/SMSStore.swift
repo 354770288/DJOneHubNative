@@ -95,15 +95,17 @@ final class SMSStore: ObservableObject {
         Task {
             defer { refreshInFlight = false }
             do {
-                let st: SMSStatus = try await client.get("api/sms/status")
+                var refreshError: String?
                 if force || items.isEmpty {
-                    let _: SMSRefreshResult = try await client.send("api/sms/refresh")
+                    do {
+                        let _: SMSRefreshResult = try await client.send("api/sms/refresh")
+                    } catch { refreshError = error.localizedDescription }
                 }
                 let list: [SMSItem] = try await client.get("api/sms")
                 let storageRes: SMSStorageResponse? = try? await client.get("api/sms/storage")
-                status = st
+                status = try await client.get("api/sms/status", as: SMSStatus.self)
                 storage = storageRes
-                lastError = nil
+                lastError = refreshError
                 busy = false
                 await handleNewMessages(list)
                 items = list

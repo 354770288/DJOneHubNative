@@ -53,10 +53,11 @@ type commandRequest struct {
 
 // Manager 管理单个 EC20 模块的 AT 指令通信
 type Manager struct {
-	cfg      config.DeviceConfig
-	atPort   string
-	port     serial.Port
-	portMode *serial.Mode
+	commandGroup sync.RWMutex
+	cfg          config.DeviceConfig
+	atPort       string
+	port         serial.Port
+	portMode     *serial.Mode
 
 	// 通道驱动的异步架构
 	stop        chan struct{}
@@ -1734,6 +1735,20 @@ func (m *Manager) executeAT(cmd, logCmd string, timeout time.Duration, silent, h
 }
 
 func (m *Manager) executeATChecked(cmd, logCmd string, timeout time.Duration, silent, highPriority bool, beforeWrite func() error) (string, error) {
+	m.commandGroup.RLock()
+	defer m.commandGroup.RUnlock()
+	return m.executeGroupedAT(cmd, logCmd, timeout, silent, highPriority, beforeWrite)
+}
+
+// WithSMSCommands keeps storage selection, identity checks and index operations on the same AT sequence.
+func (m *Manager) WithSMSCommands(work func(func(string, time.Duration) (string, error)) error) error {
+	m.commandGroup.Lock()
+	defer m.commandGroup.Unlock()
+	return work(func(cmd string, timeout time.Duration) (string, error) {
+		return m.executeGroupedAT(cmd, "SMS storage", timeout, true, false, nil)
+	})
+}
+func (m *Manager) executeGroupedAT(cmd, logCmd string, timeout time.Duration, silent, highPriority bool, beforeWrite func() error) (string, error) {
 	if !m.HasATPort() {
 		return "", errors.New("当前设备没有可用 AT 端口")
 	}

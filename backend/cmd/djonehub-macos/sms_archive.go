@@ -89,55 +89,42 @@ func (ar *smsArchive) add(items []receivedSMS) (int, error) {
 	return added, nil
 }
 
-// remove 按发送者、内容和最接近的时间删除一条归档短信。
-func (ar *smsArchive) remove(sender, content string, ts time.Time) {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	index := closestSMSMatchIndex(ar.items, sender, content, ts)
-	if index < 0 {
-		return
+// replace updates the in-memory view only when the replacement is durable.
+func (ar *smsArchive) replace(next []receivedSMS) error {
+	if ar.loadErr != nil {
+		return ar.loadErr
 	}
-	ar.items = append(ar.items[:index], ar.items[index+1:]...)
-	ar.save()
+	if err := writePrivateJSON(ar.path, next); err != nil {
+		return err
+	}
+	ar.items = next
+	return nil
 }
 
-// removeID 删除同一逻辑短信的全部归档表示。
-func (ar *smsArchive) removeID(id string) int {
+func (ar *smsArchive) remove(sender, content string, ts time.Time) error {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
-	filtered, deleted := removeSMSByID(ar.items, id)
-	if deleted > 0 {
-		ar.items = filtered
-		ar.save()
+	i := closestSMSMatchIndex(ar.items, sender, content, ts)
+	if i < 0 {
+		return ar.loadErr
 	}
-	return deleted
+	return ar.replace(slices.Delete(slices.Clone(ar.items), i, i+1))
 }
-
-// removeSender 删除同一号码的全部本机归档，返回删除数量。
-func (ar *smsArchive) removeSender(sender string) int {
+func (ar *smsArchive) removeMatching(match func(receivedSMS) bool) (int, error) {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
-	filtered := ar.items[:0]
-	deleted := 0
-	for _, it := range ar.items {
-		if smsSenderMatches(it.Sender, sender) {
-			deleted++
-			continue
-		}
-		filtered = append(filtered, it)
+	next := slices.DeleteFunc(slices.Clone(ar.items), match)
+	n := len(ar.items) - len(next)
+	if n == 0 {
+		return 0, ar.loadErr
 	}
-	if deleted > 0 {
-		ar.items = filtered
-		ar.save()
+	if err := ar.replace(next); err != nil {
+		return 0, err
 	}
-	return deleted
+	return n, nil
 }
-
-func (ar *smsArchive) clear() {
+func (ar *smsArchive) clear() error {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
-	if len(ar.items) > 0 {
-		ar.items = nil
-		ar.save()
-	}
+	return ar.replace(nil)
 }

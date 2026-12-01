@@ -85,8 +85,8 @@ func (a *app) emailCardID() string {
 	if isActiveESIMOperation(a.currentESIMOperation()) {
 		return ""
 	}
-	response, err := a.runATOK("AT+QCCID", 3*time.Second)
-	if err != nil {
+	response, err := a.runATCommand("AT+QCCID", 3*time.Second)
+	if !a.callModeATCommandAccepted(response, err) {
 		return ""
 	}
 	return normalizeSIMIdentifier(parseUSBATPrefixed(response, "+QCCID:"))
@@ -221,20 +221,4 @@ func (a *app) startEmailForwarder(ctx context.Context) {
 		return
 	}
 	go a.smsEmail.Run(ctx)
-	if a.modem != nil {
-		// Serial modems use asynchronous SMS callbacks, including when the inbox is empty.
-		// Observe the card independently so the first live callback has an established baseline.
-		go func() {
-			ticker := time.NewTicker(8 * time.Second)
-			defer ticker.Stop()
-			for {
-				a.beginEmailCapture()
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
-	}
 }

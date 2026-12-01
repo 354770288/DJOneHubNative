@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -13,7 +17,17 @@ import (
 
 // Module storage can retain SMS across card swaps. Only accept messages dated after
 // the current card was first observed, during the same forwarding configuration.
+type cardWindow struct {
+	Epoch    time.Time
+	CardHash string
+	Since    time.Time
+}
+
 type smsEmailSource struct {
+	path        string
+	saved       cardWindow
+	interrupted bool
+	moduleSince time.Time
 	mu          sync.Mutex
 	epoch       time.Time
 	card        string
@@ -21,6 +35,7 @@ type smsEmailSource struct {
 }
 
 type smsEmailCapture struct {
+	moduleSince time.Time
 	epoch       time.Time
 	card        string
 	connectedAt time.Time
@@ -29,10 +44,41 @@ type smsEmailCapture struct {
 func (s *smsEmailSource) observe(epoch time.Time, card string, now time.Time) smsEmailCapture {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !epoch.Equal(s.epoch) || card != s.card {
-		s.epoch, s.card, s.connectedAt = epoch, card, now
+	if card == "" {
+		s.interrupted = true
+		if epoch.IsZero() {
+			s.card = ""
+		}
+		return smsEmailCapture{epoch: epoch}
 	}
-	return smsEmailCapture{s.epoch, s.card, s.connectedAt}
+	if card != s.card || !epoch.Equal(s.epoch) {
+		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(card)))
+		s.card, s.epoch, s.connectedAt, s.moduleSince = card, epoch, now, now
+		if s.saved.Epoch.Equal(epoch) && s.saved.CardHash == hash {
+			s.connectedAt = s.saved.Since
+		}
+		s.saved = cardWindow{epoch, hash, s.connectedAt}
+		if s.path != "" {
+			if err := writePrivateJSON(s.path, s.saved); err != nil {
+				s.saved = cardWindow{}
+			}
+		}
+	} else if s.interrupted {
+		s.moduleSince = now
+	}
+	s.interrupted = false
+	return smsEmailCapture{card: s.card, epoch: s.epoch, connectedAt: s.connectedAt, moduleSince: s.moduleSince}
+}
+
+func (s *smsEmailSource) restore(path string) {
+	s.path = path
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &s.saved)
+	}
+}
+
+func (c smsEmailCapture) unresolved(item receivedSMS) bool {
+	return !c.epoch.IsZero() && item.ModuleStorage != "SM" && !item.Timestamp.Before(c.connectedAt) && item.Timestamp.Before(c.moduleSince)
 }
 
 func (a *app) emailCardID() string {
@@ -77,7 +123,7 @@ func isActiveEmailProfile(card string, groups []esim.EUICCProfiles) bool {
 func (c smsEmailCapture) candidates(items []receivedSMS) []smsmail.Message {
 	var messages []smsmail.Message
 	for _, item := range items {
-		if item.Direction != "in" || item.Sender == "" || item.Content == "" || item.Timestamp.Before(c.connectedAt) {
+		if c.unresolved(item) || item.Direction != "in" || item.Sender == "" || item.Content == "" || item.Timestamp.Before(c.connectedAt) {
 			continue
 		}
 		messages = append(messages, smsmail.Message{ID: smsStableID(item), Sender: item.Sender, Body: item.Content, Received: item.Timestamp})
@@ -87,17 +133,20 @@ func (c smsEmailCapture) candidates(items []receivedSMS) []smsmail.Message {
 	return messages
 }
 
-func (a *app) forwardReceivedSMS(c smsEmailCapture, items []receivedSMS) {
+func (a *app) forwardReceivedSMS(c smsEmailCapture, items []receivedSMS) bool {
+	if c.epoch.IsZero() {
+		return true
+	}
 	if c.card == "" {
-		return
+		return false
 	}
 	messages := c.candidates(items)
 	if !a.smsEmail.Wanted(c.epoch, messages) {
-		return
+		return true
 	}
 	manager, _ := a.currentESIMManager()
 	if manager == nil {
-		return
+		return false
 	}
 	groups, err := manager.GetProfiles()
 	// A hot swap can leave a cached profile list from the previous eUICC.
@@ -106,16 +155,21 @@ func (a *app) forwardReceivedSMS(c smsEmailCapture, items []receivedSMS) {
 			groups, err = manager.GetProfiles()
 		}
 	}
-	if err != nil || !isActiveEmailProfile(c.card, groups) {
-		return
+	if err == nil && !isActiveEmailProfile(c.card, groups) {
+		return a.beginEmailCapture() == c
+	}
+	if err != nil {
+		return false
 	}
 	// Recheck the live ICCID after reading the SMS and the eUICC profile list.
 	if a.beginEmailCapture() != c {
-		return
+		return false
 	}
 	if err := a.smsEmail.Enqueue(c.epoch, messages); err != nil {
 		a.smsEmail.ReportError(err)
+		return false
 	}
+	return true
 }
 
 func (a *app) serveSMSEmail(w http.ResponseWriter, r *http.Request) {

@@ -38,6 +38,7 @@ import (
 // Web 前端已移除：原生 macOS 应用不再需要内嵌网页资源
 
 type receivedSMS struct {
+	parts     []usbATSMSPDU
 	ID        string    `json:"id,omitempty"`
 	Sender    string    `json:"sender"`
 	Content   string    `json:"content"`
@@ -96,10 +97,9 @@ type app struct {
 	usbATBackoffUntil time.Time
 	usbATBackoffErr   string
 
-	smsMu          sync.RWMutex
-	sms            []receivedSMS
-	smsSendMu      sync.Mutex
-	smsReassembler *smscodec.Reassembler
+	smsMu     sync.RWMutex
+	sms       []receivedSMS
+	smsSendMu sync.Mutex
 
 	smsPollMu        sync.Mutex
 	smsEmail         *smsmail.Forwarder
@@ -256,7 +256,6 @@ func main() {
 				usbDevice:       usbDevice,
 				usbAT:           usbATDevice,
 				smsPollInterval: 8 * time.Second,
-				smsReassembler:  smscodec.NewReassembler(),
 			}
 			if usbDevice != nil {
 				log.Printf("DJI USB device detected without AT serial port: %s %s (%s:%s)",
@@ -650,7 +649,13 @@ func (a *app) recordSMS(sender, content string, timestamp time.Time) {
 	items := []receivedSMS{{Sender: sender, Content: content, Timestamp: timestamp, Direction: "in"}}
 	capture := a.beginEmailCapture()
 	a.mergeSMS(items)
-	a.forwardReceivedSMS(capture, items)
+	if !a.forwardReceivedSMS(capture, items) {
+		if _, err := a.smsArchive.add(items); err != nil {
+			a.setSMSPollStatus(err)
+		} else {
+			a.setSMSPollStatus(errors.New("短信来源或邮件投递待核对，已保存到本机"))
+		}
+	}
 }
 
 func (a *app) mergeSMS(messages []receivedSMS) (newCount int, total int) {
@@ -732,100 +737,45 @@ func (a *app) pollSMSOnce() error {
 		return err
 	}
 	capture := a.beginEmailCapture()
-	messages, err := a.readUSBATSMS()
+	card := capture.card
+	if a.smsAdopt && capture.epoch.IsZero() {
+		card = a.emailCardID()
+	}
+	messages, readErr := a.readUSBATSMS()
+	newCount, total := a.mergeSMS(messages)
+	mailOK := a.forwardReceivedSMS(capture, messages)
+	err := readErr
+	if a.smsAdopt && len(messages) > 0 {
+		if _, saveErr := a.smsArchive.add(messages); saveErr != nil {
+			err = fmt.Errorf("短信归档失败，已保留原件: %w", saveErr)
+		} else if card == "" || !mailOK {
+			err = errors.New("短信已留在设备，等待核对卡片或邮件队列")
+		} else if readErr == nil {
+			var ready []receivedSMS
+			var held bool
+			for _, m := range messages {
+				if capture.unresolved(m) {
+					held = true
+					continue
+				}
+				ready = append(ready, m)
+			}
+			err = a.usbAT.smsTransaction(func(cmd smsCommand) error { return cleanArchivedSMS(cmd, card, ready) })
+			if err == nil && held {
+				err = errors.New("卡号短时中断，来源待核对的模块短信已保留")
+			}
+		}
+	}
 	if err != nil {
 		a.resetUSBATIfGone(err)
 		a.setSMSPollStatus(err)
 		return err
-	}
-	newCount, total := a.mergeSMS(messages)
-	a.forwardReceivedSMS(capture, messages)
-	if a.smsAdopt && len(messages) > 0 {
-		// 接管模式：短信持久化到本机后清理 SIM 与模块原始存储
-		archived := a.smsArchive.add(messages)
-		if archived > 0 {
-			log.Printf("SMS archived %d message(s) locally", archived)
-		}
-		if _, _, err := a.clearUSBATSMSMemory("SM"); err != nil {
-			log.Printf("clear SM SMS after adopt failed: %v", err)
-		}
-		if _, _, err := a.clearUSBATSMSMemory("ME"); err != nil {
-			log.Printf("clear ME SMS after adopt failed: %v", err)
-		}
-		a.smsMu.Lock()
-		a.sms = nil
-		a.smsMu.Unlock()
 	}
 	a.setSMSPollStatus(nil)
 	if newCount > 0 {
 		log.Printf("SMS poll cached %d new message(s), total %d", newCount, total)
 	}
 	return nil
-}
-
-func (a *app) ensureUSBAT() error {
-	if a.modem != nil || a.usbAT != nil {
-		return nil
-	}
-	if a.currentUSBDevice() == nil {
-		a.port = "未检测到 DJI USB 设备"
-		a.discoveryError = "DJI USB device is not connected"
-		return errors.New("DJI USB device is not connected")
-	}
-	if !a.usbATBackoffUntil.IsZero() && time.Now().Before(a.usbATBackoffUntil) {
-		if a.usbATBackoffErr != "" {
-			return fmt.Errorf("USB AT is cooling down after disconnect: %s", a.usbATBackoffErr)
-		}
-		return errors.New("USB AT is cooling down after disconnect")
-	}
-	dev, err := openDJIUSBAT()
-	if err != nil {
-		return err
-	}
-	a.usbAT = dev
-	a.usbATBackoffUntil = time.Time{}
-	a.usbATBackoffErr = ""
-	a.port = dev.Description()
-	a.discoveryError = ""
-	log.Printf("USB AT bridge opened on DJI %s", dev.Description())
-	// The first open may fail while USB is re-enumerating. When a later poll
-	// succeeds, rebuild the eSIM service that startup could not create.
-	a.initUSBATESIMManager()
-	return nil
-}
-
-func (a *app) resetUSBATIfGone(err error) {
-	if err == nil || a.usbAT == nil {
-		return
-	}
-	text := strings.ToUpper(err.Error())
-	if !strings.Contains(text, "NO_DEVICE") &&
-		!strings.Contains(text, "NOT_FOUND") &&
-		!strings.Contains(text, "USB AT COMMAND TIMED OUT") {
-		return
-	}
-	a.markUSBATDetached(err.Error())
-}
-
-// markUSBATDetached clears state belonging to a physically removed module.
-// A later status/SMS poll will discover and open a newly connected module.
-func (a *app) markUSBATDetached(reason string) {
-	a.emailSource.observe(time.Time{}, "", time.Now())
-	a.onURCHangup()
-	if a.usbAT != nil {
-		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
-		a.usbAT.Close()
-		a.usbAT = nil
-	}
-	a.usbDevice = nil
-	a.port = "未检测到 DJI USB 设备"
-	a.discoveryError = "DJI USB device is not connected"
-	a.usbATBackoffUntil = time.Now().Add(2 * time.Second)
-	a.usbATBackoffErr = reason
-	a.resetModuleVoiceState()
-	if manager, _ := a.currentESIMManager(); manager != nil {
-		manager.NotifyModemReset()
-	}
 }
 
 func (a *app) routes() http.Handler {
@@ -911,7 +861,7 @@ func (a *app) health(w http.ResponseWriter, _ *http.Request) {
 	usbDevice := a.currentUSBDevice()
 	esimManager, _ := a.currentESIMManager()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "port": a.port, "esim_available": esimManager != nil,
+		"pid": os.Getpid(), "ok": true, "port": a.port, "esim_available": esimManager != nil,
 		"usb_device": usbDevice, "discovery_error": a.discoveryError,
 	})
 }
@@ -1143,83 +1093,6 @@ func parseUSBATQNWInfo(resp string) (mode, duplex, band string, channel uint32) 
 	return mode, duplex, band, channel
 }
 
-func (a *app) readUSBATSMS() ([]receivedSMS, error) {
-	if _, err := a.usbAT.Command("AT+CMGF=0", 3*time.Second); err != nil {
-		return nil, fmt.Errorf("set SMS PDU mode: %w", err)
-	}
-	memories := []string{"SM", "ME"}
-	seen := make(map[string]bool)
-	messages := make([]receivedSMS, 0)
-	var errs []string
-	for _, memory := range memories {
-		items, err := a.readUSBATSMSFromMemory(memory)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", memory, err))
-			continue
-		}
-		for _, item := range items {
-			key := item.Sender + "\x00" + item.Content + "\x00" + item.Timestamp.Format(time.RFC3339Nano)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			messages = append(messages, item)
-		}
-	}
-	if len(messages) == 0 && len(errs) == len(memories) {
-		return nil, fmt.Errorf("list SMS failed: %s", strings.Join(errs, "; "))
-	}
-	sort.SliceStable(messages, func(i, j int) bool {
-		return messages[i].Timestamp.After(messages[j].Timestamp)
-	})
-	return messages, nil
-}
-
-func (a *app) readUSBATSMSFromMemory(memory string) ([]receivedSMS, error) {
-	if _, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
-		return nil, fmt.Errorf("select storage: %w", err)
-	}
-	resp, err := a.usbAT.Command("AT+CMGL=4", 15*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("list SMS: %w", err)
-	}
-	pdus := parseUSBATCMGL(resp)
-	messages := make([]receivedSMS, 0, len(pdus))
-	for _, item := range pdus {
-		msg, concat, err := decodeUSBATPDU(item.header, item.pdu)
-		if err != nil {
-			messages = append(messages, receivedSMS{
-				Sender:    "PDU",
-				Content:   fmt.Sprintf("[短信解析失败] %v\n%s", err, item.pdu),
-				Timestamp: time.Now(),
-			})
-			continue
-		}
-		if concat.IsConcat {
-			if a.smsReassembler == nil {
-				a.smsReassembler = smscodec.NewReassembler()
-			}
-			complete, content := a.smsReassembler.Add(msg.Sender, concat, msg.Content)
-			if !complete {
-				continue
-			}
-			msg.Content = content
-			log.Printf("USB AT long SMS reassembled: sender=%s segments=%d", msg.Sender, concat.Total)
-		}
-		msg.ModuleStorage = memory
-		msg.ModuleIndex = item.index
-		msg.Direction = "in"
-		messages = append(messages, msg)
-	}
-	if a.smsReassembler != nil {
-		a.smsReassembler.Cleanup(10 * time.Minute)
-	}
-	sort.SliceStable(messages, func(i, j int) bool {
-		return messages[i].Timestamp.After(messages[j].Timestamp)
-	})
-	return messages, nil
-}
-
 func (a *app) clearUSBATSMSMemory(memory string) (before, after int, err error) {
 	resp, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 	if err != nil {
@@ -1268,9 +1141,13 @@ func parseUSBATCMGL(resp string) []usbATSMSPDU {
 		if !smscodec.IsHexString(next) {
 			continue
 		}
-		index := 0
-		if m := indexRe.FindStringSubmatch(lines[i]); m != nil {
-			index, _ = strconv.Atoi(m[1])
+		m := indexRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		index, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
 		}
 		pdu, _ := smscodec.TrimFullPDUHexByATHeader(next, lines[i])
 		out = append(out, usbATSMSPDU{index: index, header: lines[i], pdu: pdu})
@@ -1380,131 +1257,11 @@ func (a *app) smsStorageUsage(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"usage": usage})
 }
 
-// smsArchive 本机短信归档：持久化到 Application Support 目录 JSON 文件
-type smsArchive struct {
-	mu    sync.Mutex
-	path  string
-	items []receivedSMS
-}
-
-func newSMSArchive(path string) *smsArchive {
-	ar := &smsArchive{path: path}
-	ar.load()
-	return ar
-}
-
-func (ar *smsArchive) load() {
-	data, err := os.ReadFile(ar.path)
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(data, &ar.items)
-}
-
-func (ar *smsArchive) save() {
-	data, err := json.Marshal(ar.items)
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(ar.path, data, 0o600)
-}
-
-// snapshot 返回归档内容副本
-func (ar *smsArchive) snapshot() []receivedSMS {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	return append([]receivedSMS(nil), ar.items...)
-}
-
-// add 合并新短信到归档（去重），返回新增数量；短信归本机所有，清除模块位置信息
-func (ar *smsArchive) add(items []receivedSMS) int {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	seen := make(map[string]bool, len(ar.items)+len(items))
-	for _, it := range ar.items {
-		seen[smsCacheKey(it)] = true
-	}
-	added := 0
-	for _, it := range items {
-		key := smsCacheKey(it)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		// 保留原始来源（SM/ME），标记已归档到本机
-		it.Archived = true
-		ar.items = append(ar.items, it)
-		added++
-	}
-	if added > 0 {
-		sort.SliceStable(ar.items, func(i, j int) bool {
-			return ar.items[i].Timestamp.After(ar.items[j].Timestamp)
-		})
-		if len(ar.items) > 1000 {
-			ar.items = ar.items[:1000]
-		}
-		ar.save()
-	}
-	return added
-}
-
-// remove 按发送者、内容和最接近的时间删除一条归档短信。
-func (ar *smsArchive) remove(sender, content string, ts time.Time) {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	index := closestSMSMatchIndex(ar.items, sender, content, ts)
-	if index < 0 {
-		return
-	}
-	ar.items = append(ar.items[:index], ar.items[index+1:]...)
-	ar.save()
-}
-
-// removeID 删除同一逻辑短信的全部归档表示。
-func (ar *smsArchive) removeID(id string) int {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	filtered, deleted := removeSMSByID(ar.items, id)
-	if deleted > 0 {
-		ar.items = filtered
-		ar.save()
-	}
-	return deleted
-}
-
-// removeSender 删除同一号码的全部本机归档，返回删除数量。
-func (ar *smsArchive) removeSender(sender string) int {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	filtered := ar.items[:0]
-	deleted := 0
-	for _, it := range ar.items {
-		if smsSenderMatches(it.Sender, sender) {
-			deleted++
-			continue
-		}
-		filtered = append(filtered, it)
-	}
-	if deleted > 0 {
-		ar.items = filtered
-		ar.save()
-	}
-	return deleted
-}
-
-func (ar *smsArchive) clear() {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	if len(ar.items) > 0 {
-		ar.items = nil
-		ar.save()
-	}
-}
-
 func (a *app) initSMSArchive() {
 	dir := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "DJOneHubNative")
 	_ = os.MkdirAll(dir, 0o700)
 	a.dataDir = dir
+	a.emailSource.restore(filepath.Join(dir, "sms-email-source.json"))
 	a.smsEmail = smsmail.Open(filepath.Join(dir, "sms-email.json"))
 	a.callMode = newCallModeStatus("checking", "正在检查通话模式")
 	a.callMode.RuntimePath = a.runtimeDirectory()
@@ -1578,8 +1335,10 @@ func (a *app) allSMS() []receivedSMS {
 
 func (a *app) smsStatus(w http.ResponseWriter, _ *http.Request) {
 	count := len(a.allSMS())
+	a.smsMu.RLock()
 	lastPoll := a.smsLastPoll
 	lastPollError := a.smsLastPollError
+	a.smsMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":           count,
 		"polling":         a.modem == nil,
@@ -1608,6 +1367,8 @@ func (a *app) refreshSMS(w http.ResponseWriter, _ *http.Request) {
 // POST /api/sms/delete：删除单条短信并同步内存缓存。
 // 模块短信按存储+索引删除；发送记录等无模块索引的短信（index<=0）仅从内存缓存删除。
 func (a *app) deleteSMS(w http.ResponseWriter, r *http.Request) {
+	a.smsPollMu.Lock()
+	defer a.smsPollMu.Unlock()
 	var body struct {
 		ID        string    `json:"id"`
 		Storage   string    `json:"storage"`
@@ -1686,6 +1447,8 @@ func (a *app) deleteSMS(w http.ResponseWriter, r *http.Request) {
 // POST /api/sms/delete-sender：按对方号码删除完整会话。
 // 模块短信先逐条通过 AT 删除，全部成功后再同步清理内存缓存与本机归档。
 func (a *app) deleteSMSSender(w http.ResponseWriter, r *http.Request) {
+	a.smsPollMu.Lock()
+	defer a.smsPollMu.Unlock()
 	var body struct {
 		Sender string `json:"sender"`
 	}
@@ -1824,6 +1587,8 @@ func removeSMSByID(items []receivedSMS, id string) ([]receivedSMS, int) {
 
 // GET /api/sms/adopt：查询接管模式状态
 func (a *app) getSMSAdopt(w http.ResponseWriter, _ *http.Request) {
+	a.smsPollMu.Lock()
+	defer a.smsPollMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": a.smsAdopt})
 }
 
@@ -1835,6 +1600,8 @@ func (a *app) setSMSAdopt(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	a.smsPollMu.Lock()
+	defer a.smsPollMu.Unlock()
 	a.smsAdopt = body.Enabled
 	a.persistSMSAdopt()
 	log.Printf("SMS adopt mode set to %v", body.Enabled)
@@ -1843,6 +1610,8 @@ func (a *app) setSMSAdopt(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/sms/clear：按选择清空 SIM 卡（SM）、模块（ME）、本机存储，可多选
 func (a *app) clearSMS(w http.ResponseWriter, r *http.Request) {
+	a.smsPollMu.Lock()
+	defer a.smsPollMu.Unlock()
 	var body struct {
 		SM    bool `json:"sm"`
 		ME    bool `json:"me"`

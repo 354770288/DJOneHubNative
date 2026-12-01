@@ -24,7 +24,7 @@ DJOneHub.app
 | `app/Sources/DashboardStore.swift` | 首页数据缓存：2s 轮询（状态/流量/通话/短信接管同步） |
 | `app/Sources/UnixSocketURLProtocol.swift` | http+unix:// URLProtocol（POSIX socket + HTTP/1.1 解析，支持 Content-Length/chunked） |
 | `app/Sources/APIClient.swift` | URLSession 封装；dateEncodingStrategy = .iso8601（Go RFC3339） |
-| `app/Sources/AudioBridge.swift` | CoreAudio IOProc 音频桥（含重采样，当前语音不可用但架构保留） |
+| `app/Sources/AudioBridge.swift` | CoreAudio IOProc 音频桥（含重采样，设备验证范围见 CALL_AUDIO.md） |
 | `app/Sources/Views/HomeView.swift` | 首页：概览条/设备信息/网络与流量/网卡优先级/短信接管/语音卡片 |
 | `app/Sources/Views/SMSView.swift` | 会话式短信（列表+聊天气泡），详情弹窗/删除/回复 |
 | `app/Sources/Views/ESIMView.swift` | eSIM Profile 管理 |
@@ -37,13 +37,13 @@ DJOneHub.app
 ### 1. 短信存储模型（三层）
 - **SIM 卡（SM）** 与 **模块（ME）** 存储：硬件源头，短信保留在这里（默认）
 - **内存缓存**：后端进程内，最多 500 条
-- **本机归档**（接管模式开启或发送记录）：`sms-archive.json`，最多 1000 条
+- **本机归档**（接管模式开启或发送记录）：`sms-archive.json`，以原子替换写入，直到用户删除
 - 短信列表 = 内存 + 归档合并去重（按 sender+content+timestamp 的 key）
 - 单条删除按 存储+索引（SM/ME）或 sender+content+时间窗口（本机）
 - 清空支持多选：SIM / 模块 / 本机（`POST /api/sms/clear`）
 
 ### 2. 短信接管模式（`smsAdopt`）
-- 开启后：轮询读到的短信持久化到本机归档 → 清空 SM/ME 原始存储
+- 开启后：轮询读到的短信持久化到本机归档 → 核对当前卡号、存储区、索引和原始 PDU → 逐条清理已确认原件
 - 状态持久化到 `sms-adopt.json`，**以后端为准**（app 启动拉取真实状态）
 - 发送记录（direction=out）**总是**归档，不依赖开关
 
@@ -53,14 +53,14 @@ DJOneHub.app
 - 模块网卡识别：模块 USB 产品名（Baiwang）匹配 Hardware Port 名
 - 前端拖拽排序：onDrag/onDrop + DropDelegate（**不要用 List+onMove，ScrollView 内嵌 List 渲染不可靠**）
 
-### 4. 通话控制（语音音频不可用，控制保留）
+### 4. 通话控制（双向音频需要模块通话模式及系统音频权限）
 - `AT+CLCC` 轮询通话状态（stat: 0=active,2=dialing,3=alerting,4/5=incoming,6=disconnected）
 - **无号码的 active 条目视为固件残留**（ATH/CHUP 清不掉），忽略
 - 来电横幅（顶部 overlay）+ 拨号/挂断；状态卡住时轮询失败标记 "unknown"
 
 ### 5. 服务生命周期
 - app 启动自动拉起后端、退出自动停止（无手动开关）
-- `BackendProcess.start()` 的 guard 写法注意：`state == .failed("")` 永远不匹配，失败后无法重启——用 `if case .running = state, process?.isRunning == true { return }`
+- 后台通过带启动凭证的健康检查后显示就绪。旧进程退出不会清空新进程状态。
 
 ### 6. 应用分流（默认关闭）
 

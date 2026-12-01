@@ -35,7 +35,7 @@ type requestPrincipal struct {
 }
 
 func (p requestPrincipal) grants(scope string) bool {
-	if scope == "" || p.Kind == "app" || p.Kind == "legacy" {
+	if scope == "" || p.Kind == "app" {
 		return true
 	}
 	_, ok := p.Scopes[scope]
@@ -89,9 +89,7 @@ func (a *app) agentAccessMiddleware(next http.Handler) http.Handler {
 func authenticateLocalRequest(r *http.Request) (requestPrincipal, int, string, string) {
 	appToken := strings.TrimSpace(os.Getenv(appTokenEnvironment))
 	if appToken == "" {
-		// Standalone development and existing unit tests remain usable. The native
-		// app always supplies a random token in production.
-		return requestPrincipal{Kind: "legacy", ID: "legacy"}, 0, "", ""
+		return requestPrincipal{}, http.StatusForbidden, "app_token_missing", "后台缺少启动凭证，请从 DJOneHub 启动"
 	}
 
 	if tokenMatches(r.Header.Get(appTokenHeader), appToken) {

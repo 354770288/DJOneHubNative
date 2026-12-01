@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"sync"
 	"time"
@@ -26,14 +27,13 @@ type idempotencyEntry struct {
 
 type idempotencyStore struct {
 	mu      sync.Mutex
+	path    string
 	entries map[string]*idempotencyEntry
 }
 
 func newIdempotencyStore() *idempotencyStore {
 	return &idempotencyStore{entries: make(map[string]*idempotencyEntry)}
 }
-
-var agentIdempotency = newIdempotencyStore()
 
 var idempotentCLIPaths = map[string]bool{
 	"POST /api/sms/send":    true,
@@ -44,7 +44,11 @@ var idempotentCLIPaths = map[string]bool{
 }
 
 func (a *app) agentIdempotencyMiddleware(next http.Handler) http.Handler {
-	return agentIdempotency.middleware(next)
+	store := newIdempotencyStore()
+	if a.dataDir != "" {
+		store.path = filepath.Join(a.dataDir, "cli-requests.json")
+	}
+	return store.middleware(next)
 }
 
 func (s *idempotencyStore) middleware(next http.Handler) http.Handler {
@@ -95,7 +99,31 @@ func (s *idempotencyStore) middleware(next http.Handler) http.Handler {
 			}
 		}()
 		buffer := newBufferedResponseWriter()
+		if s.path != "" {
+			old, err := claimCLIRequest(s.path, storeKey, bodyHash)
+			if err != nil || old != nil {
+				if err != nil {
+					writeCodedError(buffer, 503, "journal_unavailable", "无法保存请求，请检查本机存储", true)
+				} else {
+					old.replay(buffer, bodyHash)
+				}
+				s.complete(entry, buffer)
+				completed = true
+				replayBufferedResponse(w, entry, old != nil)
+				// Remove cached failures so a repaired disk or changed journal can be checked.
+				s.mu.Lock()
+				delete(s.entries, storeKey)
+				s.mu.Unlock()
+				return
+			}
+		}
 		next.ServeHTTP(buffer, r)
+		if s.path != "" {
+			if err := finishCLIRequest(s.path, storeKey, bodyHash, buffer); err != nil {
+				buffer = newBufferedResponseWriter()
+				writeCodedError(buffer, 409, "result_uncertain", "设备可能已执行，请先核对结果", false)
+			}
+		}
 		s.complete(entry, buffer)
 		completed = true
 		replayBufferedResponse(w, entry, false)
@@ -133,6 +161,8 @@ func (s *idempotencyStore) complete(entry *idempotencyEntry, response *bufferedR
 }
 
 func (s *idempotencyStore) abandon(key string, entry *idempotencyEntry) {
+	entry.status = http.StatusConflict
+	entry.body = []byte(`{"code":"result_uncertain","error":"设备操作结果待核对"}`)
 	s.mu.Lock()
 	if s.entries[key] == entry {
 		delete(s.entries, key)

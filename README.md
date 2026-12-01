@@ -127,3 +127,9 @@ API 模型与端点已通过无硬件环境自动验证（`app/Tests/APIProbe`�
 - DJOneHubNative 基于 [ZenGeekLabs/DJOneHub](https://github.com/ZenGeekLabs/DJOneHub) 开发，保留了其 Go 核心，并将原有 Web 界面重构为原生 SwiftUI 应用。
 - [iniwex5/vohive](https://github.com/iniwex5/vohive) 是 DJOneHub 的上游项目，本项目沿用了其中的核心实现与许可证声明。
 - 通话功能的实现参考了 [rogerbush007-a11y/DJOneHub-mac-enhanced](https://github.com/rogerbush007-a11y/DJOneHub-mac-enhanced) 提供的方案。
+
+### 短信接管与断线恢复
+
+接管开启后，应用按条保存短信并核对卡号和原文。写盘失败、读取不完整或来源不明时，短信保留在设备上。邮件授权码错误会暂停发送，重新保存正确的授权码后继续。最终投递结果待核对时，先查收件箱，再决定是否手动重试。
+
+发布版本由本仓库的 VERSION 文件或发布标签指定。支持 macOS 13 及以上。macOS 26 的云端构建覆盖安装包和本机接口，真实模块收发、通话和系统分流需在设备上验收。详细设备记录见 docs/CALL_AUDIO.md。

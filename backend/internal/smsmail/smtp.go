@@ -105,6 +105,7 @@ func (a loginAuth) Next(challenge []byte, more bool) ([]byte, error) {
 	}
 }
 
+var errCredentials = errors.New("SMTP 认证失败，请检查用户名及邮箱授权码并重新保存")
 var errUncertain = errors.New("SMTP 最终确认中断，请先检查收件箱")
 
 func deliver(ctx context.Context, s Settings, password string, m Message, tlsConfig *tls.Config) error {
@@ -162,7 +163,11 @@ func submitSMTP(ctx context.Context, conn net.Conn, s Settings, password string,
 		return errors.New("SMTP 服务器未提供 PLAIN 或 LOGIN 认证")
 	}
 	if err := client.Auth(auth); err != nil {
-		return errors.New("SMTP 认证失败，请检查用户名及邮箱授权码")
+		var reply *textproto.Error
+		if errors.As(err, &reply) && reply.Code >= 500 {
+			return errCredentials
+		}
+		return errors.New("SMTP 认证暂时失败，将稍后重试")
 	}
 	if err := client.Mail(s.From); err != nil {
 		return errors.New("SMTP 服务器拒绝发件邮箱")

@@ -27,7 +27,14 @@ type queued struct {
 	Uncertain bool `json:"uncertain,omitempty"`
 }
 
+const maxQueued = 1000
+const seenRetention = 90 * 24 * time.Hour
+
 type diskState struct {
+	RetryAfter        time.Time `json:"retry_after,omitempty"`
+	Failures          int       `json:"failures,omitempty"`
+	CredentialBlocked bool      `json:"credential_blocked,omitempty"`
+
 	Settings   Settings             `json:"settings"`
 	SecretID   string               `json:"secret_id,omitempty"`
 	Since      time.Time            `json:"since"`
@@ -173,6 +180,9 @@ func (f *Forwarder) Configure(s Settings, password string) error {
 		next.Queue, next.Seen, next.LastResult = nil, nil, ""
 	}
 	next.Settings = s
+	next.CredentialBlocked = false
+	next.Failures = 0
+	next.RetryAfter = time.Time{}
 	if err := f.commit(next); err != nil {
 		if password != "" {
 			f.vault.remove(next.SecretID)
@@ -234,21 +244,40 @@ func (f *Forwarder) Enqueue(since time.Time, messages []Message) error {
 		next.Seen = make(map[string]time.Time)
 	}
 	next.Queue = slices.Clone(next.Queue)
+	cutoff := time.Now().Add(-seenRetention)
+	pending := map[string]bool{}
+	for _, q := range next.Queue {
+		pending[q.ID] = true
+	}
+	for id, seen := range next.Seen {
+		if seen.Before(cutoff) && !pending[id] {
+			delete(next.Seen, id)
+		}
+	}
+	var backlog error
 	for _, m := range messages {
 		if _, known := next.Seen[m.ID]; known || !f.newMessage(m, since) {
 			continue
 		}
+		if m.Received.Before(cutoff) {
+			backlog = errors.New("有超出投递核对期限的短信，已保留原件")
+			continue
+		}
+		if len(next.Queue) >= maxQueued {
+			backlog = errors.New("邮件积压已达上限，已保留其余短信原件")
+			break
+		}
 		next.Seen[m.ID] = m.Received
 		next.Queue = append(next.Queue, queued{Message: m})
 	}
-	if len(next.Queue) == len(f.state.Queue) {
-		return nil
+	if len(next.Queue) == len(f.state.Queue) && len(next.Seen) == len(f.state.Seen) {
+		return backlog
 	}
 	if err := f.commit(next); err != nil {
 		return err
 	}
 	f.notify()
-	return nil
+	return backlog
 }
 
 // An interrupted DATA acknowledgement cannot be safely retried automatically. The user may explicitly retry.
@@ -292,7 +321,7 @@ func (f *Forwarder) sendNext(ctx context.Context) bool {
 	f.mu.Lock()
 	state := f.state
 	index := slices.IndexFunc(state.Queue, func(q queued) bool { return !q.Uncertain })
-	if f.fault != nil || !state.Settings.Enabled || index < 0 {
+	if f.fault != nil || !state.Settings.Enabled || index < 0 || state.CredentialBlocked || time.Now().Before(state.RetryAfter) {
 		f.mu.Unlock()
 		return false
 	}
@@ -314,11 +343,19 @@ func (f *Forwarder) sendNext(ctx context.Context) bool {
 	next := f.state
 	next.Queue = slices.Clone(next.Queue)
 	if err == nil {
+		next.Failures = 0
+		next.RetryAfter = time.Time{}
 		next.Queue = slices.Delete(next.Queue, index, index+1)
 		next.LastResult = "SMTP 服务器已接受邮件 · " + time.Now().Format("01-02 15:04")
 	} else {
 		next.Queue[index].Uncertain = errors.Is(err, errUncertain)
 		next.LastResult = err.Error()
+		if errors.Is(err, errCredentials) {
+			next.CredentialBlocked = true
+		} else if !next.Queue[index].Uncertain {
+			next.Failures = min(next.Failures+1, 7)
+			next.RetryAfter = time.Now().Add(time.Minute << (next.Failures - 1))
+		}
 	}
 	if e := f.commit(next); e != nil {
 		f.state.LastResult = e.Error()

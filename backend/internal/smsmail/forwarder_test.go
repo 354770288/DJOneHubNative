@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -75,6 +76,10 @@ func TestQueueLifecycle(t *testing.T) {
 	if reopened.sendNext(ctx) || reopened.Status().Pending != 1 {
 		t.Fatal("failed attempt lost")
 	}
+	if reopened.sendNext(ctx) || attempts != 1 {
+		t.Fatal("retry ignored backoff")
+	}
+	reopened.state.RetryAfter = time.Now().Add(-time.Second)
 	if !reopened.sendNext(ctx) || reopened.Status().Pending != 0 || reopened.Wanted(epoch, batch) {
 		t.Fatal("successful attempt not committed")
 	}
@@ -147,5 +152,40 @@ func TestSettingsCommitFailurePreservesOldCredential(t *testing.T) {
 	}
 	if got, _ := f.vault.get(old); got != "fixture-secret" || len(f.vault.(memorySecrets)) != 1 {
 		t.Fatal("keychain update was not rolled back")
+	}
+}
+
+func TestCredentialPauseAndBacklog(t *testing.T) {
+	f, settings := fixture(t)
+	now := time.Now()
+	for i := 0; i < 10000; i++ {
+		if f.state.Seen == nil {
+			f.state.Seen = map[string]time.Time{}
+		}
+		f.state.Seen[strconv.Itoa(i)] = now.Add(-2 * seenRetention)
+	}
+	batch := make([]Message, maxQueued+1)
+	for i := range batch {
+		batch[i] = Message{ID: "m" + strconv.Itoa(i), Body: "hello", Sender: "fixture", Received: now}
+	}
+	if err := f.Enqueue(f.Since(), batch); err == nil || f.Status().Pending != maxQueued || len(f.state.Seen) != maxQueued {
+		t.Fatal("unbounded queue or missing warning")
+	}
+	calls := 0
+	f.send = func(context.Context, Settings, string, Message) error { calls++; return errCredentials }
+	f.sendNext(context.Background())
+	f.sendNext(context.Background())
+	if calls != 1 || !Open(f.path).state.CredentialBlocked {
+		t.Fatal("did not pause after rejected credential")
+	}
+	if err := f.Configure(settings, "corrected"); err != nil {
+		t.Fatal(err)
+	}
+	f.send = func(context.Context, Settings, string, Message) error { return nil }
+	if !f.sendNext(context.Background()) {
+		t.Fatal("credentials did not resume delivery")
+	}
+	if err := f.Enqueue(f.Since(), batch); err != nil || f.Status().Pending != maxQueued {
+		t.Fatal("backlog not recovered", err)
 	}
 }

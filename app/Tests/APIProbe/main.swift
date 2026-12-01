@@ -47,19 +47,12 @@ Task {
             let st: SMSStatus = try await client.get("api/sms/status")
             try require(st.count != nil, "count missing")
         }
-        await check("sms send (无硬件应报错)") {
+        await check("拒绝空短信") {
             do {
-                let _: SMSSendResult = try await client.send("api/sms/send", body: SMSSendRequest(phone: "10086", message: "test"))
-                // 如果硬件存在则发送成功也 OK
+                let _: SMSSendResult = try await client.send("api/sms/send", body: SMSSendRequest(phone: "", message: ""))
+                throw CheckError("empty recipient accepted")
             } catch let error as APIError {
-                try require(error.statusCode >= 400, "unexpected status \(error.statusCode)")
-            }
-        }
-        await check("at (无硬件应报错)") {
-            do {
-                let _: ATResult = try await client.send("api/at", body: ATRequest(command: "AT"))
-            } catch let error as APIError {
-                try require(error.statusCode >= 400, "unexpected status \(error.statusCode)")
+                try require(error.statusCode == 400, "unexpected status")
             }
         }
         await check("network diagnostic") {

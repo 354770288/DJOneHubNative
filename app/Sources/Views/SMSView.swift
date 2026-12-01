@@ -117,7 +117,7 @@ struct SMSView: View {
                 Text("\(count) 条").font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-            if let error = smsStore.lastError, !error.isEmpty {
+            if let error = smsStore.lastError ?? smsStore.status?.lastPollError, !error.isEmpty {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.red)
                     .lineLimit(1)

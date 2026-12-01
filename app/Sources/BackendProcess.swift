@@ -39,7 +39,7 @@ final class BackendProcess: ObservableObject {
     }
 
     func start() {
-        if case .running = state, process?.isRunning == true { return }
+        if process?.isRunning == true { return }
         guard let binary = binaryURL else {
             state = .failed("缺少后端程序 djonehubd")
             return
@@ -60,7 +60,7 @@ final class BackendProcess: ObservableObject {
         proc.standardError = errPipe
         proc.terminationHandler = { [weak self] p in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.process === p else { return }
                 self.process = nil
                 self.childPID = 0
                 if self.state == .running || self.state == .starting {
@@ -89,9 +89,12 @@ final class BackendProcess: ObservableObject {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // 等待 socket 就绪
+            let client = APIClient(timeoutInterval: 1)
             for _ in 0..<50 {
-                if FileManager.default.fileExists(atPath: self.socketPath) {
+                guard self.process === proc else { return }
+                let health = try? await client.get("api/health", as: HealthStatus.self)
+                guard self.process === proc else { return }
+                if proc.isRunning, health?.ok == true, health?.pid == proc.processIdentifier {
                     self.state = .running
                     return
                 }
@@ -101,12 +104,17 @@ final class BackendProcess: ObservableObject {
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
+            guard self.process === proc else { return }
+            proc.terminate()
             self.state = .failed("后端启动超时")
         }
     }
 
     func stop() {
         if let proc = process, proc.isRunning {
+            process = nil
+            childPID = 0
+            state = .stopped
             proc.terminate()
         }
         stdoutTask?.cancel()

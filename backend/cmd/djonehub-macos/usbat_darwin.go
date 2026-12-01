@@ -194,10 +194,22 @@ func (u *usbAT) CommandChecked(cmd string, timeout time.Duration, beforeWrite fu
 
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	return u.commandLocked(cmd, timeout, beforeWrite)
+}
+
+func (u *usbAT) smsTransaction(work func(smsCommand) error) error {
+	if u == nil {
+		return errors.New("USB unavailable")
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return work(func(cmd string, timeout time.Duration) (string, error) { return u.commandLocked(cmd, timeout, nil) })
+}
+
+func (u *usbAT) commandLocked(cmd string, timeout time.Duration, beforeWrite func() error) (string, error) {
 	if u.handle == nil {
 		return "", errors.New("USB AT device is not open")
 	}
-
 	u.drainLocked()
 	if beforeWrite != nil {
 		if err := beforeWrite(); err != nil {
@@ -388,24 +400,9 @@ func atResponseComplete(resp string) bool {
 		atResponseIsError(normalized)
 }
 
-func atResponseIsError(resp string) bool {
-	normalized := strings.ToUpper(strings.ReplaceAll(resp, "\r\n", "\n"))
-	return strings.Contains(normalized, "\nERROR\n") ||
-		strings.HasSuffix(normalized, "\nERROR") ||
-		strings.Contains(normalized, "+CME ERROR:") ||
-		strings.Contains(normalized, "+CMS ERROR:")
-}
-
 func atResponseHasPrompt(resp string) bool {
 	trimmed := strings.TrimRight(resp, " \t\r\n")
 	return strings.HasSuffix(trimmed, ">")
-}
-
-// A probe must receive OK. ERROR merely proves that a bulk interface accepted
-// bytes; it is not the modem's AT channel (the QMI interface can do that).
-func atProbeSucceeded(resp string) bool {
-	normalized := strings.ReplaceAll(strings.TrimSpace(resp), "\r\n", "\n")
-	return normalized == "OK" || strings.HasSuffix(normalized, "\nOK")
 }
 
 func normalizeATResponse(resp string) string {

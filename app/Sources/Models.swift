@@ -4,6 +4,7 @@ import Foundation
 
 /// GET /api/health 的响应模型
 struct HealthStatus: Decodable {
+    let pid: Int32?
     let ok: Bool
     let port: String?
     let esimAvailable: Bool?
@@ -11,7 +12,7 @@ struct HealthStatus: Decodable {
     let usbDevice: USBDeviceStatus?
 
     enum CodingKeys: String, CodingKey {
-        case ok, port
+        case ok, port, pid
         case esimAvailable = "esim_available"
         case discoveryError = "discovery_error"
         case usbDevice = "usb_device"

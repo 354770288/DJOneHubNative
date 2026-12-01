@@ -26,6 +26,9 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
+      # Match the v0.1.2 ARM release. Xcode 16 copies .icon as raw files.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      RELEASE_MACOS_SDK: '26.5'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -34,6 +37,11 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - name: Verify release toolchain
+        run: |
+          xcodebuild -version
+          test "$(xcodebuild -version | head -1)" = "Xcode 26.6"
+          test "$(xcrun --sdk macosx --show-sdk-version)" = "$RELEASE_MACOS_SDK"
       - name: Resolve version
         id: version
         env:
@@ -182,7 +190,12 @@ jobs:
             DMG="DJOneHub-${TAG}${VARIANT}.dmg"
             sed "s|DJOneHub-arm64.app|$APP|" scripts/dmgbuild.json > "/tmp/dmgbuild${VARIANT}.json"
             dmgbuild -s "/tmp/dmgbuild${VARIANT}.json" "DJOneHub" "dist/$DMG"
-            echo "created dist/$DMG"
+            case "$VARIANT" in
+              -arm64) targets=arm64 ;;
+              -x86_64) targets=x86_64 ;;
+              *) targets="arm64 x86_64" ;;
+            esac
+            bash scripts/check-release-dmg.sh "dist/$DMG" "$targets" "$RELEASE_MACOS_SDK" "${TAG#v}"
           done
 
       - name: Record checksums

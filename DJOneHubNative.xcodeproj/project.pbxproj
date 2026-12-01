@@ -21,6 +21,7 @@
 		54258D3AB4EA79D64B9769B3 /* AIIntegrationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B68BDF48EC6B8FF5E91BA86 /* AIIntegrationView.swift */; };
 		60159F5217ABF610D1D9B6B9 /* ESIMView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2726B5DD5C2CB2DB372DDF46 /* ESIMView.swift */; };
 		6CBBAFE572724327D9CC7ED5 /* ESIMQRCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0747434AEA6A6C68C4D3FA4 /* ESIMQRCode.swift */; };
+		50FE230AE6384E5CB4CCB3CE /* SMSEmailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13B2D640A1444E2EA21AF816 /* SMSEmailView.swift */; };
 		7132C6870A22C6E7C3CD0A9D /* SMSView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FE8CEA7FD366A18D63D79BB /* SMSView.swift */; };
 		839CB9910988FF644BF48F48 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = EF323F316D84B16D3F424AA1 /* AppIcon.icon */; };
 		84E4D093EDD886B641C6ED0F /* AttentionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8D12A59DEC449800F89AD9B /* AttentionStore.swift */; };
@@ -43,6 +44,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		13B2D640A1444E2EA21AF816 /* SMSEmailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMSEmailView.swift; sourceTree = "<group>"; };
 		1FE8CEA7FD366A18D63D79BB /* SMSView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMSView.swift; sourceTree = "<group>"; };
 		2726B5DD5C2CB2DB372DDF46 /* ESIMView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESIMView.swift; sourceTree = "<group>"; };
 		2ADF4F5CB5DF476DA82A150E /* LocalBackendAuthentication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBackendAuthentication.swift; sourceTree = "<group>"; };
@@ -161,6 +163,7 @@
 				FCF20520A20CFDC1ACF07AF4 /* DiagnosticsView.swift */,
 				2726B5DD5C2CB2DB372DDF46 /* ESIMView.swift */,
 				DC11388FA67B835A55D6B961 /* HomeView.swift */,
+				13B2D640A1444E2EA21AF816 /* SMSEmailView.swift */,
 				1FE8CEA7FD366A18D63D79BB /* SMSView.swift */,
 				BBEB127E5FB81A8F005E5AD4 /* TrafficRoutingView.swift */,
 			);
@@ -302,6 +305,7 @@
 				3F6C769CD04308BE9CA17D4E /* RoutingModels.swift in Sources */,
 				D3238E4E67EDAA6BCCA830B5 /* RoutingStore.swift in Sources */,
 				CCDD69D5E523420BC2C5E3EE /* SMSStore.swift in Sources */,
+				50FE230AE6384E5CB4CCB3CE /* SMSEmailView.swift in Sources */,
 				7132C6870A22C6E7C3CD0A9D /* SMSView.swift in Sources */,
 				32737C7137357EA4DB902286 /* TrafficRoutingView.swift in Sources */,
 				E7EBC99E07FAFF36998EB28F /* UnixSocketURLProtocol.swift in Sources */,

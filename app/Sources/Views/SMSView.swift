@@ -6,6 +6,7 @@ struct SMSView: View {
     @EnvironmentObject private var attentionStore: AttentionStore
     @State private var showCompose = false
     @State private var showClearOptions = false
+    @State private var showEmailForwarding = false
     @State private var selectedItem: SMSItem?
     @State private var selectedPhone: String?
     @State private var deleteTarget: SMSDeleteTarget?
@@ -61,6 +62,7 @@ struct SMSView: View {
                 smsStore.refresh(force: true)
             })
         }
+        .sheet(isPresented: $showEmailForwarding) { SMSEmailView() }
         .sheet(isPresented: $showClearOptions) {
             SMSClearView(onDone: { smsStore.refresh(force: true) })
         }
@@ -119,6 +121,9 @@ struct SMSView: View {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.red)
                     .lineLimit(1)
+            }
+            Button { showEmailForwarding = true } label: {
+                Label("邮件转发", systemImage: "envelope")
             }
             Button("清空短信") {
                 showClearOptions = true

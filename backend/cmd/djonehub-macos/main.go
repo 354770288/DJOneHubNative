@@ -31,6 +31,7 @@ import (
 	"github.com/iniwex5/vohive/internal/config"
 	"github.com/iniwex5/vohive/internal/esim"
 	"github.com/iniwex5/vohive/internal/modem"
+	"github.com/iniwex5/vohive/internal/smsmail"
 	"github.com/iniwex5/vohive/pkg/smscodec"
 )
 
@@ -100,6 +101,9 @@ type app struct {
 	smsSendMu      sync.Mutex
 	smsReassembler *smscodec.Reassembler
 
+	smsPollMu        sync.Mutex
+	smsEmail         *smsmail.Forwarder
+	emailSource      smsEmailSource
 	smsPollInterval  time.Duration
 	smsLastPoll      time.Time
 	smsLastPollError string
@@ -268,7 +272,6 @@ func main() {
 				instance.initUSBATESIMManager()
 			}
 			log.Printf("modem discovery skipped: %v", err)
-			go instance.startSMSPoller(context.Background())
 			instance.initSMSArchive()
 			serve(instance, listen)
 			return
@@ -294,6 +297,7 @@ func main() {
 	}
 
 	instance := &app{modem: manager, port: port, smsPollInterval: 8 * time.Second}
+	instance.initSMSArchive()
 	manager.SetSMSCallback(instance.recordSMS)
 	manager.SetRingCallback(instance.onURCRing)
 	manager.SetClipCallback(instance.onURCClip)
@@ -324,7 +328,6 @@ func main() {
 
 	go manager.CheckAllSMS()
 
-	instance.initSMSArchive()
 	serve(instance, listen)
 }
 
@@ -392,6 +395,10 @@ func serve(instance *app, listen string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	instance.startEmailForwarder(ctx)
+	if instance.modem == nil {
+		go instance.startSMSPoller(ctx)
+	}
 
 	ln, err := listenWith(listen, server)
 	if err != nil {
@@ -640,9 +647,10 @@ func usbSpeedName(speed int) string {
 }
 
 func (a *app) recordSMS(sender, content string, timestamp time.Time) {
-	a.mergeSMS([]receivedSMS{{
-		Sender: sender, Content: content, Timestamp: timestamp, Direction: "in",
-	}})
+	items := []receivedSMS{{Sender: sender, Content: content, Timestamp: timestamp, Direction: "in"}}
+	capture := a.beginEmailCapture()
+	a.mergeSMS(items)
+	a.forwardReceivedSMS(capture, items)
 }
 
 func (a *app) mergeSMS(messages []receivedSMS) (newCount int, total int) {
@@ -714,6 +722,8 @@ func (a *app) startSMSPoller(ctx context.Context) {
 }
 
 func (a *app) pollSMSOnce() error {
+	a.smsPollMu.Lock()
+	defer a.smsPollMu.Unlock()
 	if a.modem != nil {
 		return nil
 	}
@@ -721,6 +731,7 @@ func (a *app) pollSMSOnce() error {
 		a.setSMSPollStatus(err)
 		return err
 	}
+	capture := a.beginEmailCapture()
 	messages, err := a.readUSBATSMS()
 	if err != nil {
 		a.resetUSBATIfGone(err)
@@ -728,6 +739,7 @@ func (a *app) pollSMSOnce() error {
 		return err
 	}
 	newCount, total := a.mergeSMS(messages)
+	a.forwardReceivedSMS(capture, messages)
 	if a.smsAdopt && len(messages) > 0 {
 		// 接管模式：短信持久化到本机后清理 SIM 与模块原始存储
 		archived := a.smsArchive.add(messages)
@@ -798,6 +810,7 @@ func (a *app) resetUSBATIfGone(err error) {
 // markUSBATDetached clears state belonging to a physically removed module.
 // A later status/SMS poll will discover and open a newly connected module.
 func (a *app) markUSBATDetached(reason string) {
+	a.emailSource.observe(time.Time{}, "", time.Now())
 	a.onURCHangup()
 	if a.usbAT != nil {
 		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
@@ -821,6 +834,10 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/health", a.health)
 	mux.HandleFunc("GET /api/status", a.status)
 	mux.HandleFunc("GET /api/sms", a.listSMS)
+	mux.HandleFunc("GET /api/sms/email", a.serveSMSEmail)
+	mux.HandleFunc("PUT /api/sms/email", a.serveSMSEmail)
+	mux.HandleFunc("POST /api/sms/email/test", a.serveSMSEmail)
+	mux.HandleFunc("POST /api/sms/email/retry", a.serveSMSEmail)
 	mux.HandleFunc("GET /api/sms/status", a.smsStatus)
 	mux.HandleFunc("GET /api/sms/storage", a.smsStorageUsage)
 	mux.HandleFunc("POST /api/sms/send", a.sendSMS)
@@ -1488,6 +1505,7 @@ func (a *app) initSMSArchive() {
 	dir := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "DJOneHubNative")
 	_ = os.MkdirAll(dir, 0o700)
 	a.dataDir = dir
+	a.smsEmail = smsmail.Open(filepath.Join(dir, "sms-email.json"))
 	a.callMode = newCallModeStatus("checking", "正在检查通话模式")
 	a.callMode.RuntimePath = a.runtimeDirectory()
 	a.smsArchive = newSMSArchive(filepath.Join(dir, "sms-archive.json"))

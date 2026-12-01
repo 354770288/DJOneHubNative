@@ -36,6 +36,14 @@ jobs:
           make install >/dev/null
           lipo -info "$RUNNER_TEMP/libusb/lib/libusb-1.0.0.dylib"
 
+      - name: Test eSIM email forwarding
+        working-directory: backend
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/libusb/lib/pkgconfig
+        run: |
+          go test -race ./internal/smsmail
+          go test ./cmd/djonehub-macos -run '^TestSMSEmail'
+
       - name: Build apps
         env:
           PKG_CONFIG_PATH: ${{ runner.temp }}/libusb/lib/pkgconfig

@@ -7,8 +7,12 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: macos-26
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -20,6 +24,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: macOS-appearance
+          name: macOS-appearance-${{ matrix.runner }}
           path: evidence
           if-no-files-found: warn

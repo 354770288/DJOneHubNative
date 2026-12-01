@@ -23,15 +23,19 @@ capture() {
 for v in 0.1.2 0.1.4 0.1.5; do
   file="DJOneHub-v$v-arm64.dmg"
   if [[ "$v" == 0.1.5 ]]; then
-    for attempt in {1..30}; do
+    for attempt in {1..60}; do
       if gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
       sleep 30
     done
   fi
+  download() {
+    local name=$1 digest
+    curl -fLsS --retry 4 --retry-all-errors -o "$RUNNER_TEMP/$name" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/$name?qa=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+    digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$v" --jq ".assets[] | select(.name==\"$name\") | .digest")
+    echo "${digest#sha256:}  $RUNNER_TEMP/$name" | shasum -a 256 -c -
+  }
   dmg="$RUNNER_TEMP/$file"
-  curl -fLsS --retry 4 --retry-all-errors -o "$dmg" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/$file?qa=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-  digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$v" --jq ".assets[] | select(.name==\"$file\") | .digest")
-  echo "${digest#sha256:}  $dmg" | shasum -a 256 -c -
+  download "$file"
   out="evidence/v$v"
   mkdir -p "$out"
   hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg" -quiet
@@ -53,6 +57,17 @@ for v in 0.1.2 0.1.4 0.1.5; do
   assets="$app/Contents/Resources/Assets.car"
   xcrun assetutil --info "$assets" > "$out/assets.json"
   "$probe" icon "$app" "$out/installed-app.png"
+  # On Intel, record Finder for the actual ARM DMG, then run its universal sibling.
+  if [[ "$(uname -m)" == x86_64 ]]; then
+    hdiutil detach "$volume" -quiet
+    universal="DJOneHub-v$v.dmg"
+    download "$universal"
+    hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$RUNNER_TEMP/$universal" -quiet
+    rm -r "$app"
+    ditto "$volume/DJOneHub.app" "$app"
+    codesign --verify --deep --strict "$app"
+    echo "Running universal release on Intel" | tee "$out/runtime-architecture.txt"
+  fi
   open -R "$app" || true
   sleep 2
   capture "$out/finder-applications.png" Finder ""

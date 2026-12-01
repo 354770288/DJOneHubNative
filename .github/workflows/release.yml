@@ -52,7 +52,8 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - name: Build universal libusb
         run: |
-          curl --fail --location --retry 3 -o libusb.tar.bz2 https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.tar.bz2
+          curl --fail --location --retry 3 --retry-all-errors -o libusb.tar.bz2 \
+            "https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.tar.bz2?run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf  libusb.tar.bz2" | shasum -a 256 -c -
           tar xjf libusb.tar.bz2
           cd libusb-1.0.30

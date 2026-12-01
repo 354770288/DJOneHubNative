@@ -21,7 +21,8 @@ jobs:
     uses: ./.github/workflows/checks.yml
   build:
     needs: checks
-    runs-on: macos-26
+    # This Tahoe runner produced the verified universal, ARM and Intel v0.1.5 DMGs.
+    runs-on: macos-26-intel
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     env:

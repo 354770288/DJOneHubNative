@@ -1,0 +1,25 @@
+name: Compare released ARM DMGs
+on:
+  push:
+    branches: [qa/macos-appearance-0.1.5]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare installed releases on one desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/qa/compare-dmgs.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: macOS-appearance
+          path: evidence
+          if-no-files-found: warn

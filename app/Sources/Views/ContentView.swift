@@ -112,7 +112,7 @@ struct ContentView: View {
             presenting: updateChecker.pendingUpdate
         ) { release in
             Button("前往更新") {
-                if let url = updateChecker.downloadURL {
+                if let url = updateChecker.downloadURL(for: release) {
                     NSWorkspace.shared.open(url)
                 }
                 updateChecker.dismissUpdate()

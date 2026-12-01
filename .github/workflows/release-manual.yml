@@ -65,6 +65,11 @@ jobs:
           go test -race ./internal/smsmail
           go test ./cmd/djonehub-macos -run '^TestSMSEmail'
 
+      - name: Test update source and downloads
+        run: |
+          swiftc -parse-as-library app/Sources/UpdateChecker.swift app/Tests/UpdateProbe/main.swift -o "$RUNNER_TEMP/update-probe"
+          "$RUNNER_TEMP/update-probe"
+
       - name: Build apps
         env:
           PKG_CONFIG_PATH: ${{ runner.temp }}/libusb/lib/pkgconfig
@@ -80,7 +85,7 @@ jobs:
             xcodebuild -project DJOneHubNative.xcodeproj -scheme DJOneHubNative \
               -configuration Release -destination 'platform=macOS' \
               -derivedDataPath build/DerivedData ARCHS="$1" CODE_SIGN_IDENTITY="-" \
-              MARKETING_VERSION="$VERSION" build
+              MARKETING_VERSION="$VERSION" DJONEHUB_RELEASE_REPOSITORY="$GITHUB_REPOSITORY" build
           }
           XCODE_BUILD "arm64 x86_64"
           cp -R build/DerivedData/Build/Products/Release/DJOneHub.app dist/DJOneHub.app
@@ -89,7 +94,9 @@ jobs:
           XCODE_BUILD "x86_64"
           cp -R build/DerivedData/Build/Products/Release/DJOneHub.app dist/DJOneHub-x86_64.app
 
-      - name: Verify macOS deployment target
+      - name: Verify app version, update source, deployment target and signatures
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           EXPECTED_MINOS="13.0"
@@ -123,6 +130,9 @@ jobs:
             dist/DJOneHub.app \
             dist/DJOneHub-arm64.app \
             dist/DJOneHub-x86_64.app; do
+            plist="$app/Contents/Info.plist"
+            test "$(plutil -extract DJOneHubReleaseRepository raw "$plist")" = "$GITHUB_REPOSITORY"
+            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$EXPECTED_VERSION"
             check_minos "$app/Contents/MacOS/DJOneHub"
             check_minos "$app/Contents/Resources/backend/djonehubd"
             check_minos "$app/Contents/Resources/backend/djonehub"

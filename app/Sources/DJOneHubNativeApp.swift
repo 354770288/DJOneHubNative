@@ -1107,13 +1107,13 @@ private struct MenuBarDashboardPanel: View {
                 Spacer(minLength: 8)
 
                 Button("下载") {
-                    if let url = updateChecker.downloadURL {
+                    if let url = updateChecker.downloadURL(for: release) {
                         NSWorkspace.shared.open(url)
                     }
                     updateChecker.dismissUpdate()
                 }
                 .controlSize(.small)
-                .disabled(updateChecker.downloadURL == nil)
+                .disabled(updateChecker.downloadURL(for: release) == nil)
             }
             .padding(.vertical, 8)
         }

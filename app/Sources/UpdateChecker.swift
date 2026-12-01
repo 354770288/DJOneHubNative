@@ -29,6 +29,50 @@ struct GitHubAsset: Decodable {
     }
 }
 
+/// 发行包在构建时绑定发布仓库，同一来源用于检查、显示和下载更新。
+struct ReleaseRepository {
+    let slug: String
+
+    init?(_ value: String?) {
+        guard let value, !value.hasSuffix("/."), !value.hasSuffix("/.."),
+              value.range(of: #"\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z"#, options: .regularExpression) != nil
+        else { return nil }
+        slug = value
+    }
+
+    var website: URL { URL(string: "https://github.com/\(slug)")! }
+    var releasesAPI: URL { URL(string: "https://api.github.com/repos/\(slug)/releases?per_page=100")! }
+
+    private func releasePage(_ tag: String) -> URL {
+        website.appendingPathComponent("releases/tag").appendingPathComponent(tag)
+    }
+
+    private func matches(_ actual: URL?, _ expected: URL) -> Bool {
+        guard let actual else { return false }
+        return actual.scheme == "https" && actual.host?.lowercased() == "github.com"
+            && actual.port == nil && actual.user == nil && actual.password == nil
+            && actual.path == expected.path
+    }
+
+    func owns(_ release: GitHubRelease) -> Bool {
+        SemanticVersion(release.tagName) != nil && matches(release.htmlUrl, releasePage(release.tagName))
+    }
+
+    func downloadURL(for release: GitHubRelease, appleSilicon: Bool) -> URL? {
+        guard owns(release) else { return nil }
+        let base = "DJOneHub-\(release.tagName)"
+        let architecture = appleSilicon ? "arm64" : "x86_64"
+        for name in ["\(base)-\(architecture).dmg", "\(base).dmg"] {
+            let url = website.appendingPathComponent("releases/download")
+                .appendingPathComponent(release.tagName).appendingPathComponent(name)
+            if release.assets?.contains(where: { $0.name == name && matches($0.browserDownloadUrl, url) }) == true {
+                return url
+            }
+        }
+        return releasePage(release.tagName)
+    }
+}
+
 /// Semantic Versioning 2.0.0 precedence (build metadata does not affect ordering).
 struct SemanticVersion: Comparable {
     private enum PrereleaseIdentifier: Equatable {
@@ -183,16 +227,19 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    private let repo = "cr-zhichen/DJOneHubNative"
+    let repository: ReleaseRepository?
+    let currentVersion: String
+    private let defaults: UserDefaults
+    private let session: URLSession
 
     @Published var channel: Channel {
         didSet {
-            UserDefaults.standard.set(channel.rawValue, forKey: Self.channelKey)
+            defaults.set(channel.rawValue, forKey: Self.channelKey)
         }
     }
     @Published var autoCheck: Bool {
         didSet {
-            UserDefaults.standard.set(autoCheck, forKey: Self.autoCheckKey)
+            defaults.set(autoCheck, forKey: Self.autoCheckKey)
         }
     }
     @Published var checking = false
@@ -204,32 +251,36 @@ final class UpdateChecker: ObservableObject {
 
     private static let channelKey = "updateChannel"
     private static let autoCheckKey = "updateAutoCheck"
-    private static let lastCheckKey = "updateLastCheck"
-    private static let skippedKey = "updateSkippedVersions"
+    private var lastCheckKey: String { "updateLastCheck.\(repository?.slug ?? "")" }
+    private var skippedKey: String { "updateSkippedVersions.\(repository?.slug ?? "")" }
 
     /// 用户选择"跳过本次更新"的版本号集合（持久化）
-    private var skippedVersions: Set<String> {
+    private var skippedVersions: Set<String> = [] {
         didSet {
-            UserDefaults.standard.set(Array(skippedVersions), forKey: Self.skippedKey)
+            defaults.set(Array(skippedVersions), forKey: skippedKey)
         }
     }
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(
+        repository: ReleaseRepository? = ReleaseRepository(Bundle.main.object(forInfoDictionaryKey: "DJOneHubReleaseRepository") as? String),
+        currentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-",
+        defaults: UserDefaults = .standard,
+        session: URLSession = .shared
+    ) {
+        self.repository = repository
+        self.currentVersion = currentVersion
+        self.defaults = defaults
+        self.session = session
         channel = Channel(rawValue: defaults.string(forKey: Self.channelKey) ?? "") ?? .stable
         if defaults.object(forKey: Self.autoCheckKey) == nil {
             defaults.set(true, forKey: Self.autoCheckKey)
         }
         autoCheck = defaults.bool(forKey: Self.autoCheckKey)
-        lastCheckDate = defaults.object(forKey: Self.lastCheckKey) as? Date
-        skippedVersions = Set(defaults.stringArray(forKey: Self.skippedKey) ?? [])
+        lastCheckDate = defaults.object(forKey: lastCheckKey) as? Date
+        skippedVersions = Set(defaults.stringArray(forKey: skippedKey) ?? [])
     }
 
     // MARK: - 版本信息
-
-    var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-"
-    }
 
     var buildNumber: String {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"
@@ -260,12 +311,8 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// 适合当前机器的 DMG 下载地址；找不到时回退到版本页面
-    var downloadURL: URL? {
-        guard let release = latestRelease else { return nil }
-        let archSuffix = isAppleSilicon ? "-arm64" : "-x86_64"
-        let dmgAssets = (release.assets ?? []).filter { $0.name.hasSuffix(".dmg") }
-        let preferred = dmgAssets.first { $0.name.contains(archSuffix) } ?? dmgAssets.first
-        return preferred?.browserDownloadUrl ?? release.htmlUrl
+    func downloadURL(for release: GitHubRelease) -> URL? {
+        repository?.downloadURL(for: release, appleSilicon: isAppleSilicon)
     }
 
     // MARK: - 检查更新
@@ -280,17 +327,19 @@ final class UpdateChecker: ObservableObject {
     /// 手动检查（点击版本行、切换渠道）不弹窗。
     func check(prompt: Bool = false) async {
         guard !checking else { return }
+        guard let repository else {
+            lastError = "此构建缺少有效的更新仓库。"
+            return
+        }
         checking = true
         lastError = nil
         defer { checking = false }
-        var url = URL(string: "https://api.github.com/repos/\(repo)/releases")!
-        url.append(queryItems: [URLQueryItem(name: "per_page", value: "100")])
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: repository.releasesAPI)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DJOneHub/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 throw URLError(.badServerResponse)
             }
@@ -306,12 +355,14 @@ final class UpdateChecker: ObservableObject {
             }
             let releases = try decoder.decode([GitHubRelease].self, from: data)
 
-            let matched = Self.selectLatestRelease(from: releases, for: channel)
+            let matched = Self.selectLatestRelease(from: releases, for: channel, repository: repository)
             latestRelease = matched
             lastCheckDate = Date()
-            UserDefaults.standard.set(lastCheckDate, forKey: Self.lastCheckKey)
-            if updateAvailable && prompt {
-                pendingUpdate = matched
+            defaults.set(lastCheckDate, forKey: lastCheckKey)
+            if prompt {
+                pendingUpdate = updateAvailable ? matched : nil
+            } else if pendingUpdate?.tagName != matched?.tagName {
+                pendingUpdate = nil
             }
         } catch {
             lastError = error.localizedDescription
@@ -352,11 +403,12 @@ final class UpdateChecker: ObservableObject {
     /// 正式版渠道只接受稳定版；测试版渠道接受稳定版、Beta 与 RC，并按 SemVer 取最高版本。
     nonisolated static func selectLatestRelease(
         from releases: [GitHubRelease],
-        for channel: Channel
+        for channel: Channel,
+        repository: ReleaseRepository
     ) -> GitHubRelease? {
         releases
             .compactMap { release -> (release: GitHubRelease, version: SemanticVersion)? in
-                guard let version = SemanticVersion(release.tagName) else { return nil }
+                guard repository.owns(release), let version = SemanticVersion(release.tagName) else { return nil }
                 return (release, version)
             }
             .filter { candidate in

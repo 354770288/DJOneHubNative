@@ -12,14 +12,14 @@
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13.0%2B-black?logo=apple&logoColor=white">
   <img alt="SwiftUI" src="https://img.shields.io/badge/SwiftUI-5-orange?logo=swift&logoColor=white">
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26.3-blue?logo=go&logoColor=white">
-  <a href="https://github.com/cr-zhichen/DJOneHubNative/releases"><img alt="Release" src="https://img.shields.io/github/v/release/cr-zhichen/DJOneHubNative"></a>
+  <a href="https://github.com/354770288/DJOneHubNative/releases"><img alt="Release" src="https://img.shields.io/github/v/release/354770288/DJOneHubNative"></a>
 </p>
 
 ## 简介
 
 DJOneHub 是大疆第一代 4G 模块管理工具的原生 macOS 重制版。SwiftUI 前端与 Go 后端通过 Unix domain socket 通信，在一个应用中完成模块状态查看、短信与 eSIM 管理、网络分流、蜂窝通话、来电提醒和调试诊断。
 
-项目由 [ZenGeekLabs/DJOneHub](https://github.com/ZenGeekLabs/DJOneHub)（源自 [iniwex5/vohive](https://github.com/iniwex5/vohive)）改造而来，保留上游 Go 核心逻辑，并以原生 SwiftUI 界面替代 Web 套壳。
+本分支基于 [cr-zhichen/DJOneHubNative](https://github.com/cr-zhichen/DJOneHubNative)。原项目由 [ZenGeekLabs/DJOneHub](https://github.com/ZenGeekLabs/DJOneHub)（源自 [iniwex5/vohive](https://github.com/iniwex5/vohive)）改造而来，保留上游 Go 核心逻辑，并以原生 SwiftUI 界面替代 Web 套壳。
 
 ## 功能
 
@@ -78,7 +78,9 @@ DJOneHub 是大疆第一代 4G 模块管理工具的原生 macOS 重制版。Swi
 
 ## 安装与运行
 
-从 [GitHub Releases](https://github.com/cr-zhichen/DJOneHubNative/releases) 下载适合当前架构的 DMG，将 App 拖入“应用程序”文件夹即可。发行版采用 ad-hoc 签名且未公证；若首次启动提示“无法验证开发者”，请先尝试打开一次，再前往“系统设置 → 隐私与安全性”点击“仍要打开”。
+从 [GitHub Releases](https://github.com/354770288/DJOneHubNative/releases) 下载适合当前架构的 DMG，将 App 拖入“应用程序”文件夹即可。发行版采用 ad-hoc 签名且未公证；若首次启动提示“无法验证开发者”，请先尝试打开一次，再前往“系统设置 → 隐私与安全性”点击“仍要打开”。
+
+从本分支 v0.1.1 升级时，请先从本仓库的 Releases 手动安装一次 v0.1.2 或更高版本。打开「关于与更新」，确认「更新来源」显示 `354770288/DJOneHubNative`。此后正式版和测试版均从该仓库检查。
 
 应用启动时会自动启动后端服务；关闭主窗口后仍在菜单栏运行，通过“退出 DJOneHub”才会停止服务。应用分流默认关闭，独立分流首次启用或更新权限服务时需要管理员授权。
 

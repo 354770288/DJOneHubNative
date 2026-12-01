@@ -25,7 +25,7 @@ struct AboutView: View {
                     }
                     Spacer()
                     Button {
-                        if let url = URL(string: "https://github.com/cr-zhichen/DJOneHubNative") {
+                        if let url = updateChecker.repository?.website {
                             NSWorkspace.shared.open(url)
                         }
                     } label: {
@@ -40,6 +40,7 @@ struct AboutView: View {
             }
 
             Section("更新检查") {
+                LabeledContent("更新来源", value: updateChecker.repository?.slug ?? "未配置")
                 Picker("更新渠道", selection: $updateChecker.channel) {
                     ForEach(UpdateChecker.Channel.allCases) { ch in
                         Text(ch.rawValue).tag(ch)
@@ -113,8 +114,7 @@ struct AboutView: View {
         Button(title) {
             if path.hasPrefix("http") {
                 if let url = URL(string: path) { NSWorkspace.shared.open(url) }
-            } else {
-                let url = URL(string: "https://github.com/cr-zhichen/DJOneHubNative/blob/main/\(path)")!
+            } else if let url = updateChecker.repository?.website.appendingPathComponent("blob/HEAD").appendingPathComponent(path) {
                 NSWorkspace.shared.open(url)
             }
         }
